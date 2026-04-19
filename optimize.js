@@ -167,27 +167,27 @@ async function addProject(page, project) {
     await page.goto('https://www.linkedin.com/in/me/edit/forms/project/new/', { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(3000);
 
-    // Project name
-    const nameInput = await page.$('input[id*="project-title"], input[name*="title"], input[placeholder*="Project name"], input[placeholder*="Ex:"]');
-    if (nameInput) {
+    await page.waitForSelector('[role="dialog"], form', { timeout: 10000 }).catch(() => {});
+    await page.waitForTimeout(1000);
+
+    // Project name (first text input in the form)
+    const nameInput = page.locator('input[type="text"]').first();
+    if (await nameInput.isVisible({ timeout: 5000 }).catch(() => false)) {
       await nameInput.click();
       await nameInput.fill(project.name);
-    }
-    await page.waitForTimeout(500);
-
-    // Description — find textarea or contenteditable
-    const descFields = await page.$$('textarea, [contenteditable="true"]');
-    if (descFields.length) {
-      await descFields[0].click();
-      await typeInField(page, project.description);
+      await page.waitForTimeout(500);
     }
 
-    // Start date — pick a year if available
-    if (project.year) {
-      const yearSelects = await page.$$('select[id*="year"], select[name*="year"]');
-      if (yearSelects.length) {
-        await yearSelects[0].selectOption({ label: project.year.toString() });
-      }
+    // Description — LinkedIn project form uses a plain textarea
+    // URL goes in description since the form has no URL field
+    const fullDesc = project.url
+      ? `${project.description}\n\n${project.url}`
+      : project.description;
+    const descField = page.locator('textarea').first();
+    if (await descField.isVisible({ timeout: 3000 }).catch(() => false)) {
+      await descField.click();
+      await descField.fill(fullDesc);
+      await page.waitForTimeout(500);
     }
 
     await clickSave(page);
@@ -290,6 +290,7 @@ async function createPost(page, content) {
     projectData = {
       name: await ask('Project name: '),
       description: await ask('Short description: '),
+      url: await ask('Project URL (optional, press Enter to skip): '),
       year: await ask('Year (optional): '),
     };
   }
