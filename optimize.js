@@ -204,26 +204,30 @@ async function createPost(page, content) {
     await page.goto('https://www.linkedin.com/feed/', { waitUntil: 'domcontentloaded' });
     await page.waitForTimeout(3000);
 
-    // Click "Start a post"
-    const startPost = await page.$('button[aria-label*="Start a post"], button:has-text("Start a post"), .share-box-feed-entry__trigger');
-    if (!startPost) throw new Error('"Start a post" button not found');
+    // Click "Start a post" — LinkedIn renders this as a non-button element
+    const startPost = page.getByText('Start a post').first();
+    if (!await startPost.isVisible({ timeout: 5000 }).catch(() => false)) throw new Error('"Start a post" element not found');
     await startPost.click();
     await page.waitForTimeout(2000);
 
     // Type post content
-    const postField = await page.$('[role="textbox"][data-placeholder*="What"], .ql-editor, [contenteditable="true"]');
-    if (!postField) throw new Error('Post field not found');
+    const postField = page.locator('[contenteditable="true"][role="textbox"], .ql-editor, [contenteditable="true"][data-placeholder]').first();
+    if (!await postField.isVisible({ timeout: 5000 }).catch(() => false)) throw new Error('Post field not found');
     await postField.click();
     await typeInField(page, content);
     await page.waitForTimeout(500);
 
     // Click Post button
-    const postBtn = await page.$('button[aria-label="Post"], button.share-actions__primary-action:has-text("Post")');
-    if (!postBtn) throw new Error('Post button not found');
+    const postBtn = page.locator('button').filter({ hasText: /^Post$/ }).first();
+    const postBtnAlt = page.locator('button.share-actions__primary-action').first();
+    const btn = await postBtn.isVisible({ timeout: 3000 }).catch(() => false)
+      ? postBtn
+      : await postBtnAlt.isVisible({ timeout: 2000 }).catch(() => false) ? postBtnAlt : null;
+    if (!btn) throw new Error('Post button not found');
 
     const confirm = await ask('Post is ready. Publish it? (y/n): ');
     if (confirm.toLowerCase() === 'y') {
-      await postBtn.click();
+      await btn.click();
       await page.waitForTimeout(3000);
       console.log('done.');
     } else {
