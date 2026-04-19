@@ -1,52 +1,18 @@
 #!/usr/bin/env node
 'use strict';
 
-/**
- * LinkedIn AI Optimizer
- * Automatically rewrites your LinkedIn headline and About section using AI.
- * Usage: node optimize.js
- */
-
 const { chromium } = require('playwright');
 const readline = require('readline');
 const https = require('https');
-const path = require('path');
 
-function ask(question, hidden = false) {
+function ask(question) {
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  if (hidden) process.stdout.write(question);
-  return new Promise(resolve => {
-    if (hidden) {
-      process.stdin.setRawMode(true);
-      let input = '';
-      process.stdin.on('data', function handler(ch) {
-        ch = ch.toString();
-        if (ch === '\n' || ch === '\r') {
-          process.stdin.setRawMode(false);
-          process.stdin.removeListener('data', handler);
-          process.stdout.write('\n');
-          rl.close();
-          resolve(input);
-        } else if (ch === '\u0003') {
-          process.exit();
-        } else {
-          input += ch;
-          process.stdout.write('*');
-        }
-      });
-    } else {
-      rl.question(question, ans => { rl.close(); resolve(ans.trim()); });
-    }
-  });
+  return new Promise(resolve => rl.question(question, ans => { rl.close(); resolve(ans.trim()); }));
 }
 
-function callOpenAI(apiKey, prompt) {
+function callOpenAI(apiKey, messages) {
   return new Promise((resolve, reject) => {
-    const body = JSON.stringify({
-      model: 'gpt-4o-mini',
-      max_tokens: 1024,
-      messages: [{ role: 'user', content: prompt }],
-    });
+    const body = JSON.stringify({ model: 'gpt-4o-mini', max_tokens: 1500, messages });
     const req = https.request({
       hostname: 'api.openai.com',
       path: '/v1/chat/completions',
@@ -58,7 +24,7 @@ function callOpenAI(apiKey, prompt) {
       },
     }, res => {
       let data = '';
-      res.on('data', chunk => data += chunk);
+      res.on('data', c => data += c);
       res.on('end', () => {
         try {
           const parsed = JSON.parse(data);
@@ -66,7 +32,7 @@ function callOpenAI(apiKey, prompt) {
           const text = parsed.choices[0].message.content.trim();
           const match = text.match(/\{[\s\S]*\}/);
           resolve(JSON.parse(match ? match[0] : text));
-        } catch (e) { reject(new Error('AI returned invalid response')); }
+        } catch { reject(new Error('AI returned invalid response. Try again.')); }
       });
     });
     req.on('error', reject);
@@ -75,36 +41,200 @@ function callOpenAI(apiKey, prompt) {
   });
 }
 
-async function fillField(page, el, text) {
-  await el.focus();
-  await page.waitForTimeout(200);
-  await page.evaluate(e => {
-    document.execCommand('selectAll', false, null);
-    document.execCommand('delete', false, null);
-    document.execCommand('insertText', false, e._fillText);
-    e.dispatchEvent(new Event('input', { bubbles: true }));
-  }, Object.assign(el, { _fillText: text }));
-  // Use evaluate with args instead
+async function typeInField(page, text) {
   await page.evaluate(({ text }) => {
     document.execCommand('selectAll', false, null);
     document.execCommand('delete', false, null);
     document.execCommand('insertText', false, text);
-    const active = document.activeElement;
-    active?.dispatchEvent(new Event('input', { bubbles: true }));
+    document.activeElement?.dispatchEvent(new Event('input', { bubbles: true }));
+    document.activeElement?.dispatchEvent(new Event('change', { bubbles: true }));
   }, { text });
   await page.waitForTimeout(300);
 }
 
-async function findAndFillActiveField(page, text) {
-  await page.evaluate(({ text }) => {
-    document.execCommand('selectAll', false, null);
-    document.execCommand('delete', false, null);
-    document.execCommand('insertText', false, text);
-    const active = document.activeElement;
-    active?.dispatchEvent(new Event('input', { bubbles: true }));
-  }, { text });
+async function clickSave(page) {
+  const btn = await page.$('button:has-text("Save")');
+  if (!btn) throw new Error('Save button not found');
+  await btn.click();
+  await page.waitForTimeout(2500);
 }
 
+async function login(page, email, password) {
+  process.stdout.write('Logging in... ');
+  await page.goto('https://www.linkedin.com/login');
+  await page.fill('#username', email);
+  await page.fill('#password', password);
+  await page.click('[type="submit"]');
+  await page.waitForTimeout(4000);
+  if (page.url().includes('checkpoint') || page.url().includes('challenge')) {
+    console.log('\n2FA required — complete it in the browser, then press Enter...');
+    await ask('Press Enter when done: ');
+  }
+  console.log('done.');
+}
+
+async function readProfile(page) {
+  await page.goto('https://www.linkedin.com/in/me/', { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(2000);
+  return page.evaluate(() => {
+    const name = document.querySelector('h1')?.textContent?.trim() || '';
+    const headline = document.querySelector('.text-body-medium.break-words')?.textContent?.trim() || '';
+    let about = '';
+    const aboutEl = document.getElementById('about');
+    if (aboutEl) {
+      const section = aboutEl.closest('section') || aboutEl.parentElement;
+      about = section?.querySelector('span[aria-hidden="true"]')?.textContent?.trim() || '';
+    }
+    return { name, headline, about };
+  });
+}
+
+// ── UPDATE HEADLINE + ABOUT ──
+async function updateHeadlineAndAbout(page, headline, about) {
+  // Headline
+  process.stdout.write('Updating headline... ');
+  await page.goto('https://www.linkedin.com/in/me/edit/intro/', { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(3000);
+  await page.evaluate(() => {
+    const d = document.querySelector('[role="dialog"] .artdeco-modal__content');
+    if (d) d.scrollTop = 500;
+    window.scrollBy(0, 500);
+  });
+  await page.waitForTimeout(1500);
+
+  const fields = await page.$$('[contenteditable="true"], [contenteditable=""]');
+  let headlineEl = null;
+  for (const f of fields) {
+    const txt = await page.evaluate(el => el.textContent.trim(), f);
+    if (txt.length > 5 && txt.length < 300) { headlineEl = f; break; }
+  }
+  if (!headlineEl) throw new Error('Headline field not found');
+  await headlineEl.click();
+  await typeInField(page, headline);
+  await clickSave(page);
+  console.log('done.');
+
+  // About
+  process.stdout.write('Updating about... ');
+  await page.goto('https://www.linkedin.com/in/me/edit/forms/summary/new/', { waitUntil: 'domcontentloaded' });
+  await page.waitForTimeout(3000);
+  const aboutFields = await page.$$('textarea, [contenteditable="true"], [contenteditable=""]');
+  if (!aboutFields.length) throw new Error('About field not found');
+  await aboutFields[0].click();
+  await typeInField(page, about);
+  await clickSave(page);
+  console.log('done.');
+}
+
+// ── ADD SKILLS ──
+async function addSkills(page, skills) {
+  console.log(`\nAdding ${skills.length} skill(s)...`);
+  for (const skill of skills) {
+    process.stdout.write(`  + ${skill}... `);
+    try {
+      await page.goto('https://www.linkedin.com/in/me/edit/forms/skill/new/', { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(3000);
+
+      // Type skill name into the autocomplete input
+      const input = await page.$('input[id*="skill"], input[placeholder*="skill"], input[placeholder*="Skill"]');
+      if (!input) { console.log('field not found, skipping'); continue; }
+
+      await input.click();
+      await input.fill(skill);
+      await page.waitForTimeout(1500);
+
+      // Pick first suggestion
+      const suggestion = await page.$('[role="option"]:first-child, .basic-typeahead__selectable:first-child, li[role="option"]:first-child');
+      if (suggestion) {
+        await suggestion.click();
+      } else {
+        // No suggestion, try pressing Enter
+        await page.keyboard.press('Enter');
+      }
+      await page.waitForTimeout(800);
+      await clickSave(page);
+      console.log('done.');
+    } catch (e) {
+      console.log(`failed (${e.message})`);
+    }
+  }
+}
+
+// ── ADD PROJECT ──
+async function addProject(page, project) {
+  process.stdout.write(`\nAdding project "${project.name}"... `);
+  try {
+    await page.goto('https://www.linkedin.com/in/me/edit/forms/project/new/', { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(3000);
+
+    // Project name
+    const nameInput = await page.$('input[id*="project-title"], input[name*="title"], input[placeholder*="Project name"], input[placeholder*="Ex:"]');
+    if (nameInput) {
+      await nameInput.click();
+      await nameInput.fill(project.name);
+    }
+    await page.waitForTimeout(500);
+
+    // Description — find textarea or contenteditable
+    const descFields = await page.$$('textarea, [contenteditable="true"]');
+    if (descFields.length) {
+      await descFields[0].click();
+      await typeInField(page, project.description);
+    }
+
+    // Start date — pick a year if available
+    if (project.year) {
+      const yearSelects = await page.$$('select[id*="year"], select[name*="year"]');
+      if (yearSelects.length) {
+        await yearSelects[0].selectOption({ label: project.year.toString() });
+      }
+    }
+
+    await clickSave(page);
+    console.log('done.');
+  } catch (e) {
+    console.log(`failed (${e.message})`);
+  }
+}
+
+// ── CREATE POST ──
+async function createPost(page, content) {
+  process.stdout.write('\nCreating LinkedIn post... ');
+  try {
+    await page.goto('https://www.linkedin.com/feed/', { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(3000);
+
+    // Click "Start a post"
+    const startPost = await page.$('button[aria-label*="Start a post"], button:has-text("Start a post"), .share-box-feed-entry__trigger');
+    if (!startPost) throw new Error('"Start a post" button not found');
+    await startPost.click();
+    await page.waitForTimeout(2000);
+
+    // Type post content
+    const postField = await page.$('[role="textbox"][data-placeholder*="What"], .ql-editor, [contenteditable="true"]');
+    if (!postField) throw new Error('Post field not found');
+    await postField.click();
+    await typeInField(page, content);
+    await page.waitForTimeout(500);
+
+    // Click Post button
+    const postBtn = await page.$('button[aria-label="Post"], button.share-actions__primary-action:has-text("Post")');
+    if (!postBtn) throw new Error('Post button not found');
+
+    const confirm = await ask('Post is ready. Publish it? (y/n): ');
+    if (confirm.toLowerCase() === 'y') {
+      await postBtn.click();
+      await page.waitForTimeout(3000);
+      console.log('done.');
+    } else {
+      console.log('cancelled.');
+    }
+  } catch (e) {
+    console.log(`failed (${e.message})`);
+  }
+}
+
+// ── MAIN ──
 (async () => {
   console.log('\n═══════════════════════════════════');
   console.log('   LinkedIn AI Optimizer');
@@ -114,152 +244,119 @@ async function findAndFillActiveField(page, text) {
   const linkedinEmail = await ask('LinkedIn email: ');
   const linkedinPassword = await ask('LinkedIn password: ');
 
-  console.log('\nWhat would you like to do?');
-  console.log('  1. Build my profile from scratch');
-  console.log('  2. Upgrade my existing profile');
-  const mode = await ask('\nEnter 1 or 2: ');
+  console.log('\nWhat would you like to do? (you can pick multiple)\n');
+  console.log('  1. Rewrite headline + about');
+  console.log('  2. Add skills');
+  console.log('  3. Add a project');
+  console.log('  4. Write and post a LinkedIn post');
+  console.log('  5. All of the above');
+  const choice = await ask('\nEnter numbers separated by commas (e.g. 1,2,3): ');
+  const choices = choice === '5' ? ['1','2','3','4'] : choice.split(',').map(s => s.trim());
 
-  let prompt;
-  if (mode === '1') {
-    console.log('\nAnswer a few questions:\n');
-    const name = await ask('Your name: ');
-    const degree = await ask('Degree & major: ');
-    const school = await ask('School: ');
-    const role = await ask('Target role: ');
-    const skills = await ask('Top skills (comma separated): ');
-    const project = await ask('Best project or experience: ');
+  // Collect info
+  let userData = {};
+  let profileMode = 'upgrade';
 
-    prompt = `You are a professional LinkedIn profile writer.
-Person: Name: ${name}, Degree: ${degree}, School: ${school}, Target role: ${role}, Skills: ${skills}, Project: ${project}
-Return ONLY valid JSON: {"headline":"...","about":"..."}
-Headline: max 220 chars, | separators, include role + top 2-3 skills.
-About: 3 short paragraphs, specific and real, end with what they're looking for.`;
-  } else {
-    const targetRole = await ask('Target role (optional, press Enter to skip): ');
-    prompt = null; // will be set after reading profile
-    console.log('\nWill read your current profile and improve it.');
-    if (targetRole) prompt = `__targetRole__${targetRole}`;
+  if (choices.includes('1')) {
+    console.log('\nProfile mode:');
+    console.log('  1. Build from scratch');
+    console.log('  2. Upgrade my existing profile');
+    profileMode = await ask('Enter 1 or 2: ');
+    if (profileMode === '1') {
+      userData.name = await ask('Your name: ');
+      userData.degree = await ask('Degree & major: ');
+      userData.school = await ask('School: ');
+      userData.role = await ask('Target role: ');
+      userData.skills = await ask('Top skills (comma separated): ');
+      userData.project = await ask('Best project or experience: ');
+    } else {
+      userData.role = await ask('Target role (optional, press Enter to skip): ');
+    }
   }
 
+  let skillsToAdd = [];
+  if (choices.includes('2')) {
+    const s = await ask('\nSkills to add (comma separated): ');
+    skillsToAdd = s.split(',').map(x => x.trim()).filter(Boolean);
+  }
+
+  let projectData = null;
+  if (choices.includes('3')) {
+    console.log('\nProject details:');
+    projectData = {
+      name: await ask('Project name: '),
+      description: await ask('Short description: '),
+      year: await ask('Year (optional): '),
+    };
+  }
+
+  let postTopic = '';
+  if (choices.includes('4')) {
+    postTopic = await ask('\nWhat should the post be about? (e.g. "just finished my stock prediction project"): ');
+  }
+
+  // Launch browser
   console.log('\nLaunching browser...');
   const browser = await chromium.launch({ headless: false, slowMo: 60 });
   const page = await browser.newPage();
   page.setDefaultTimeout(15000);
 
   try {
-    // Login
-    process.stdout.write('Logging in... ');
-    await page.goto('https://www.linkedin.com/login');
-    await page.fill('#username', linkedinEmail);
-    await page.fill('#password', linkedinPassword);
-    await page.click('[type="submit"]');
-    await page.waitForTimeout(4000);
+    await login(page, linkedinEmail, linkedinPassword);
 
-    if (page.url().includes('checkpoint') || page.url().includes('challenge')) {
-      console.log('\n2FA required — complete it in the browser, then press Enter here...');
-      await ask('Press Enter when done: ');
-    }
-    console.log('done.');
+    // Generate AI content
+    let generatedProfile = null;
+    let generatedPost = null;
 
-    // Read profile if upgrading
-    if (mode === '2') {
-      process.stdout.write('Reading your profile... ');
-      await page.goto('https://www.linkedin.com/in/me/', { waitUntil: 'domcontentloaded' });
-      await page.waitForTimeout(2000);
-
-      const profileData = await page.evaluate(() => {
-        const name = document.querySelector('h1')?.textContent?.trim() || '';
-        const headline = document.querySelector('.text-body-medium.break-words')?.textContent?.trim() || '';
-        let about = '';
-        const aboutEl = document.getElementById('about');
-        if (aboutEl) {
-          const section = aboutEl.closest('section') || aboutEl.parentElement;
-          about = section?.querySelector('span[aria-hidden="true"]')?.textContent?.trim() || '';
-        }
-        return { name, headline, about };
-      });
-      console.log('done.');
-
-      const targetRole = prompt?.replace('__targetRole__', '') || '';
-      prompt = `You are a professional LinkedIn optimizer.${targetRole ? ` Target role: ${targetRole}.` : ''}
-Current: Name: "${profileData.name}", Headline: "${profileData.headline || 'none'}", About: "${profileData.about || 'none'}"
+    if (choices.includes('1')) {
+      let prompt;
+      if (profileMode === '1') {
+        prompt = `Write an optimized LinkedIn profile.
+Person: Name: ${userData.name}, Degree: ${userData.degree}, School: ${userData.school}, Target role: ${userData.role}, Skills: ${userData.skills}, Project: ${userData.project}
 Return ONLY valid JSON: {"headline":"...","about":"..."}
-Keep their real background. Make it sharper. Headline max 220 chars with | separators. About: 3 punchy paragraphs.`;
+Headline max 220 chars with | separators. About: 3 short real paragraphs.`;
+      } else {
+        process.stdout.write('Reading current profile... ');
+        const current = await readProfile(page);
+        console.log('done.');
+        prompt = `Improve this LinkedIn profile${userData.role ? ` for ${userData.role} roles` : ''}.
+Current: Name: "${current.name}", Headline: "${current.headline || 'none'}", About: "${current.about || 'none'}"
+Return ONLY valid JSON: {"headline":"...","about":"..."}
+Keep real background. Headline max 220 chars with | separators. About: 3 punchy paragraphs.`;
+      }
+      process.stdout.write('Generating profile content... ');
+      generatedProfile = await callOpenAI(openaiKey, [{ role: 'user', content: prompt }]);
+      console.log('done.');
+      console.log('\n── Headline ──\n' + generatedProfile.headline);
+      console.log('\n── About ──\n' + generatedProfile.about);
     }
 
-    // Generate content
-    process.stdout.write('Generating optimized profile with AI... ');
-    const result = await callOpenAI(openaiKey, prompt);
-    console.log('done.\n');
-    console.log('─── Generated Headline ───');
-    console.log(result.headline);
-    console.log('\n─── Generated About ───');
-    console.log(result.about);
+    if (choices.includes('4')) {
+      process.stdout.write('Generating post... ');
+      const postResult = await callOpenAI(openaiKey, [{
+        role: 'user',
+        content: `Write a LinkedIn post about: "${postTopic}".
+Keep it short (3-5 sentences), genuine, no hashtag spam (max 3 relevant hashtags at the end), no cringe.
+Return ONLY valid JSON: {"post":"..."}`
+      }]);
+      generatedPost = postResult.post;
+      console.log('done.');
+      console.log('\n── Post ──\n' + generatedPost);
+    }
 
-    const confirm = await ask('\nLook good? Upload to LinkedIn? (y/n): ');
-    if (confirm.toLowerCase() !== 'y') {
-      console.log('Cancelled. No changes made.');
+    const go = await ask('\nLooks good? Proceed with all updates? (y/n): ');
+    if (go.toLowerCase() !== 'y') {
+      console.log('Cancelled.');
       await browser.close();
       return;
     }
 
-    // Update headline
-    process.stdout.write('\nUpdating headline... ');
-    await page.goto('https://www.linkedin.com/in/me/edit/intro/', { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(3000);
-    await page.evaluate(() => {
-      const dialog = document.querySelector('[role="dialog"] .artdeco-modal__content');
-      if (dialog) dialog.scrollTop = 500;
-      window.scrollBy(0, 500);
-    });
-    await page.waitForTimeout(1500);
+    if (generatedProfile) await updateHeadlineAndAbout(page, generatedProfile.headline, generatedProfile.about);
+    if (skillsToAdd.length) await addSkills(page, skillsToAdd);
+    if (projectData) await addProject(page, projectData);
+    if (generatedPost) await createPost(page, generatedPost);
 
-    const fields = await page.$$('input[type="text"], textarea, [contenteditable="true"], [contenteditable=""]');
-    let headlineEl = null;
-    for (const f of fields) {
-      const txt = await page.evaluate(el => (el.value || el.textContent || '').trim(), f);
-      const tag = await page.evaluate(el => el.tagName, f);
-      if (tag === 'DIV' && txt.length > 5 && txt.length < 300) { headlineEl = f; break; }
-    }
-    if (!headlineEl) throw new Error('Could not find headline field');
-
-    await headlineEl.click();
-    await page.waitForTimeout(200);
-    await page.evaluate(({ text }) => {
-      document.execCommand('selectAll', false, null);
-      document.execCommand('delete', false, null);
-      document.execCommand('insertText', false, text);
-      document.activeElement?.dispatchEvent(new Event('input', { bubbles: true }));
-    }, { text: result.headline });
-    await page.waitForTimeout(400);
-    const saveBtn1 = await page.$('button:has-text("Save")');
-    await saveBtn1?.click();
-    await page.waitForTimeout(2000);
-    console.log('done.');
-
-    // Update about
-    process.stdout.write('Updating about section... ');
-    await page.goto('https://www.linkedin.com/in/me/edit/forms/summary/new/', { waitUntil: 'domcontentloaded' });
-    await page.waitForTimeout(3000);
-
-    const aboutFields = await page.$$('textarea, [contenteditable="true"], [contenteditable=""]');
-    if (!aboutFields.length) throw new Error('Could not find About field');
-    await aboutFields[0].click();
-    await page.waitForTimeout(200);
-    await page.evaluate(({ text }) => {
-      document.execCommand('selectAll', false, null);
-      document.execCommand('delete', false, null);
-      document.execCommand('insertText', false, text);
-      document.activeElement?.dispatchEvent(new Event('input', { bubbles: true }));
-    }, { text: result.about });
-    await page.waitForTimeout(400);
-    const saveBtn2 = await page.$('button:has-text("Save")');
-    await saveBtn2?.click();
-    await page.waitForTimeout(2000);
-    console.log('done.');
-
-    console.log('\n✓ Profile updated successfully!');
-    console.log('Check linkedin.com to see your new profile.\n');
+    console.log('\n✓ All done! Check linkedin.com to see your updated profile.\n');
   } catch (e) {
     console.error('\nError:', e.message);
   }

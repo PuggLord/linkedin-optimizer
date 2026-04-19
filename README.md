@@ -20,11 +20,14 @@ You'll be prompted for your OpenAI API key and LinkedIn credentials. Nothing is 
 - [OpenAI API key](https://platform.openai.com/api-keys)
 - LinkedIn account
 
-## Modes
+## What it can do
 
-**Build from scratch** — Answer a few questions (name, degree, skills, target role, best project) and the AI builds a full profile.
+- **Rewrite headline + about** — build from scratch or upgrade your existing profile
+- **Add skills** — types each skill into LinkedIn's autocomplete and saves
+- **Add projects** — fills in project name, description, and year
+- **Write and post** — generates a LinkedIn post on any topic and publishes it
 
-**Upgrade existing** — Reads your current LinkedIn profile and rewrites it sharper. Optionally specify a target role.
+Pick any combination when you run it.
 
 ## License
 
