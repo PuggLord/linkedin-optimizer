@@ -1,0 +1,15 @@
+{
+  "name": "linkedin-optimizer",
+  "version": "1.0.0",
+  "description": "AI-powered LinkedIn profile optimizer — auto-generates and uploads optimized headline and About section",
+  "main": "optimize.js",
+  "scripts": {
+    "start": "node optimize.js"
+  },
+  "keywords": ["linkedin", "ai", "openai", "profile", "automation", "playwright"],
+  "author": "Jake Manis",
+  "license": "MIT",
+  "dependencies": {
+    "playwright": "^1.40.0"
+  }
+}
